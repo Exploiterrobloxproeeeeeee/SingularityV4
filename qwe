@@ -1,0 +1,527 @@
+-- VR Cinematic Black Hole Event LocalScript (Multi-Folder Target Edition)
+-- Place in StarterPlayerScripts or StarterCharacterScripts
+
+local VRService = game:GetService("VRService")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local ContextActionService = game:GetService("ContextActionService")
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local Lighting = game:GetService("Lighting")
+
+local player = Players.LocalPlayer
+local camera = workspace.CurrentCamera
+
+-- --- CONFIGURATION ---
+local MODEL_ID = "rbxassetid://115030676186853"
+local MAX_RAYCAST_DISTANCE = 10000
+local PULL_FORCE = 95
+local BLACK_HOLE_RADIUS = 850
+local VERTICAL_OFFSET = 16
+
+-- Triple-Press Settings
+local MULTI_PRESS_WINDOW = 0.8
+local requiredPresses = 3
+
+-- TIME CONFIGURATION
+local CHARGE_DURATION = 7.3
+
+-- AUDIO CONFIGURATION
+local SOUND_RISING_ID = "rbxassetid://107685327414013"  
+local SOUND_EXPLODE_1_ID = "rbxassetid://9041850358"     
+local SOUND_EXPLODE_2_ID = "rbxassetid://110330760974962"       
+local SOUND_COLLAPSE_ID = "rbxassetid://9113551901"      
+local SOUND_VORTEX_LOOP = "rbxassetid://9119820963"
+local SOUND_VORTEX_LOOP_2 = "rbxassetid://9112879953"
+
+-- State Trackers
+local activeModel = nil
+local blackHoleCenter = nil
+local activeLoopSound = nil
+local activeLoopSound2 = nil
+local isCastingEvent = false
+local warpCorrection = nil
+local isButtonBLocked = true -- SAFETY LOCK FLAG (Starts Locked)
+
+local pressCount = 0
+local lastPressTime = 0
+
+-- Original Lighting States
+local origAmbient = Lighting.Ambient
+local origOutdoorAmbient = Lighting.OutdoorAmbient
+local origClockTime = Lighting.ClockTime
+local origExposure = Lighting.ExposureCompensation
+
+-- --- OPTIMIZATION CACHE ENGINE ---
+local vacuumTargets = {}
+local lastCacheUpdate = 0
+local CACHE_INTERVAL = 0.5 -- Scan folders every 0.5 seconds instead of every single frame
+
+-- --- SETUP SCREEN GUI SAFETY LOCK ---
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "BlackHoleLockGui"
+screenGui.ResetOnSpawn = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+screenGui.Parent = player:WaitForChild("PlayerGui")
+
+local safetyButton = Instance.new("TextButton")
+safetyButton.Name = "SafetyButton"
+safetyButton.Size = UDim2.new(0, 200, 0, 50)
+safetyButton.Position = UDim2.new(0.05, 0, 0.85, 0)
+safetyButton.Font = Enum.Font.SourceSansBold
+safetyButton.TextSize = 15
+safetyButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+safetyButton.BorderSizePixel = 2
+safetyButton.Parent = screenGui
+
+local uiCorner = Instance.new("UICorner")
+uiCorner.CornerRadius = UDim.new(0, 8)
+uiCorner.Parent = safetyButton
+
+-- Visual lock display updates
+local function updateSafetyUI()
+    if isButtonBLocked then
+        safetyButton.Text = "Blackhole: OFF"
+        safetyButton.BackgroundColor3 = Color3.fromRGB(45, 15, 15)
+        safetyButton.BorderColor3 = Color3.fromRGB(255, 50, 50)
+    else
+        safetyButton.Text = "Blackhole: ON"
+        safetyButton.BackgroundColor3 = Color3.fromRGB(15, 45, 20)
+        safetyButton.BorderColor3 = Color3.fromRGB(50, 255, 100)
+    end
+end
+updateSafetyUI() -- Initial refresh
+
+-- Click to toggle lock state
+safetyButton.MouseButton1Click:Connect(function()
+    if isCastingEvent then return end 
+    isButtonBLocked = not isButtonBLocked
+    updateSafetyUI()
+end)
+
+-- Helper: Get Right Hand World CFrame
+local function getRightHandWorldCFrame()
+    local handCFrame = VRService:GetUserCFrame(Enum.UserCFrame.RightHand)
+    return camera.CFrame * handCFrame
+end
+
+-- Raycast from Hand direction
+local function scanForTargetPosition()
+    local handCF = getRightHandWorldCFrame()
+    local rayOrigin = handCF.Position
+    local rayDirection = handCF.LookVector * MAX_RAYCAST_DISTANCE
+    
+    local raycastParams = RaycastParams.new()
+    raycastParams.FilterType = Enum.RaycastFilterType.Exclude
+    if player.Character then
+        raycastParams.FilterDescendantsInstances = {player.Character}
+    end
+    
+    local raycastResult = workspace:Raycast(rayOrigin, rayDirection, raycastParams)
+    local rawPosition = raycastResult and raycastResult.Position or (rayOrigin + (handCF.LookVector * 120))
+    
+    return rawPosition + Vector3.new(0, VERTICAL_OFFSET, 0)
+end
+
+-- --- EXPERIMENTAL COSMIC WARP EFFECTS ---
+local function applyPersistentSkyWarp()
+    if warpCorrection then warpCorrection:Destroy() end
+    
+    warpCorrection = Instance.new("ColorCorrectionEffect")
+    warpCorrection.Name = "AtmosphericWarpCorrection"
+    warpCorrection.Saturation = 0.4
+    warpCorrection.Contrast = 0.5
+    warpCorrection.TintColor = Color3.fromRGB(220, 200, 255) 
+    warpCorrection.Parent = Lighting
+    
+    local warpTweenInfo = TweenInfo.new(0.5, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+    TweenService:Create(Lighting, warpTweenInfo, {
+        ExposureCompensation = origExposure + 1.5
+    }):Play()
+end
+
+-- --- FIXED SMOOTH SHOCKWAVE COLLAPSE SEQUENCE ---
+local function triggerCollapseCinematicSequence(position)
+    local collapseAnchor = Instance.new("Part")
+    collapseAnchor.Size = Vector3.new(1,1,1)
+    collapseAnchor.Position = position
+    collapseAnchor.Anchored = true
+    collapseAnchor.Transparency = 1
+    collapseAnchor.CanCollide = false
+    collapseAnchor.Parent = workspace
+    
+    local endSound = Instance.new("Sound")
+    endSound.SoundId = SOUND_COLLAPSE_ID
+    endSound.Volume = 10
+    endSound.Parent = collapseAnchor
+    endSound:Play()
+    
+    endSound.Ended:Connect(function()
+        collapseAnchor:Destroy()
+    end)
+
+    local collapseInvertCc = Instance.new("ColorCorrectionEffect")
+    collapseInvertCc.Saturation = -0.4
+    collapseInvertCc.Contrast = 1.2   
+    collapseInvertCc.TintColor = Color3.fromRGB(200, 220, 255) 
+    collapseInvertCc.Parent = Lighting
+    
+    task.wait(0.06) 
+    collapseInvertCc:Destroy()
+    
+    if warpCorrection then 
+        warpCorrection:Destroy() 
+        warpCorrection = nil
+    end
+    
+    Lighting.ExposureCompensation = origExposure + 0.6
+    
+    local fadeOutCc = Instance.new("ColorCorrectionEffect")
+    fadeOutCc.Brightness = 0.1 
+    fadeOutCc.Parent = Lighting
+    
+    local recoveryInfo = TweenInfo.new(1.5, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+    
+    local exposureTween = TweenService:Create(Lighting, recoveryInfo, {ExposureCompensation = origExposure})
+    local ccTween = TweenService:Create(fadeOutCc, recoveryInfo, {Brightness = 0})
+    
+    exposureTween:Play()
+    ccTween:Play()
+    
+    ccTween.Completed:Connect(function()
+        fadeOutCc:Destroy()
+    end)
+end
+
+-- --- ADVANCED MULTI-STAGE VISUAL FX ---
+local function triggerCinematicVisualSequence()
+    local invertCc = Instance.new("ColorCorrectionEffect")
+    invertCc.Saturation = -1.5 
+    invertCc.Contrast = 4 
+    invertCc.TintColor = Color3.fromRGB(252, 220, 131) 
+    invertCc.Parent = Lighting
+    
+    task.wait(0.1) 
+    invertCc:Destroy()
+    
+    local blackCc = Instance.new("ColorCorrectionEffect")
+    blackCc.Brightness = -1 
+    blackCc.Parent = Lighting
+    
+    local flashBangGui = Instance.new("ScreenGui")
+    flashBangGui.Name = "FlashBangGui"
+    flashBangGui.IgnoreGuiInset = true
+    flashBangGui.Parent = player:WaitForChild("PlayerGui")
+    
+    local flashFrame = Instance.new("Frame")
+    flashFrame.Size = UDim2.new(1, 0, 1, 0)
+    flashFrame.BackgroundColor3 = Color3.fromRGB(255, 255, 255) 
+    flashFrame.BorderSizePixel = 0
+    flashFrame.Parent = flashBangGui
+    
+    blackCc:Destroy()
+    
+    local flashCc = Instance.new("ColorCorrectionEffect")
+    flashCc.Brightness = 1
+    flashCc.Contrast = 1.5
+    flashCc.Parent = Lighting
+    
+    local extendedFadeInfo = TweenInfo.new(1.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+    
+    local frameTween = TweenService:Create(flashFrame, extendedFadeInfo, {Transparency = 1})
+    local ccTween = TweenService:Create(flashCc, extendedFadeInfo, {Brightness = 0, Contrast = 0})
+    
+    frameTween:Play()
+    ccTween:Play()
+    
+    frameTween.Completed:Connect(function()
+        flashBangGui:Destroy()
+    end)
+    
+    ccTween.Completed:Connect(function()
+        flashCc:Destroy()
+    end)
+end
+
+-- --- SLOW TO FAST ACCELERATING SNAP CUT ---
+local function playBurstCutEffect(position)
+    local cutPart = Instance.new("Part")
+    cutPart.Name = "BurstRealityCutLine"
+    cutPart.Material = Enum.Material.Neon
+    cutPart.Color = Color3.fromRGB(255, 255, 255) 
+    cutPart.Anchored = true
+    cutPart.CanCollide = false
+    
+    cutPart.Size = Vector3.new(0.01, 0.01, 0.01)
+    cutPart.CFrame = CFrame.new(position, camera.CFrame.Position) * CFrame.Angles(0, math.rad(90), 0)
+    cutPart.Parent = workspace
+    
+    local ripWidth = 145
+    
+    local burstInfo = TweenInfo.new(0.08, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+    local burstTween = TweenService:Create(cutPart, burstInfo, {
+        Size = Vector3.new(0.05, 0.05, ripWidth)
+    })
+    burstTween:Play()
+    
+    burstTween.Completed:Connect(function()
+        local fadeInfo = TweenInfo.new(0.04, Enum.EasingStyle.Linear)
+        local fadeTween = TweenService:Create(cutPart, fadeInfo, {
+            Transparency = 1,
+            Size = Vector3.new(0, 0, ripWidth) 
+        })
+        fadeTween:Play()
+        fadeTween.Completed:Connect(function()
+            cutPart:Destroy()
+        end)
+    end)
+end
+
+-- --- MAIN CINEMATIC CREATION ---
+local function startCinematicEvent(position)
+    isCastingEvent = true
+    
+    local audioAnchor = Instance.new("Part")
+    audioAnchor.Size = Vector3.new(1,1,1)
+    audioAnchor.Position = position
+    audioAnchor.Anchored = true
+    audioAnchor.Transparency = 1
+    audioAnchor.CanCollide = false
+    audioAnchor.Parent = workspace
+    
+    local chargeSound = Instance.new("Sound")
+    chargeSound.SoundId = SOUND_RISING_ID
+    chargeSound.Volume = 5
+    chargeSound.Parent = audioAnchor
+    chargeSound:Play()
+    
+    local skyTweenInfo = TweenInfo.new(CHARGE_DURATION, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+    TweenService:Create(Lighting, skyTweenInfo, {
+        Ambient = Color3.fromRGB(0, 0, 0),
+        OutdoorAmbient = Color3.fromRGB(0, 0, 0),
+        ClockTime = 0 
+    }):Play()
+    
+    task.wait(CHARGE_DURATION - 0.02)
+    playBurstCutEffect(position)
+    task.wait(0.02)
+    
+    task.spawn(triggerCinematicVisualSequence)
+    task.spawn(applyPersistentSkyWarp) 
+    
+    chargeSound:Stop()
+    
+    local boom1 = Instance.new("Sound")
+    boom1.SoundId = SOUND_EXPLODE_1_ID
+    boom1.Volume = 10
+    boom1.Parent = audioAnchor
+    boom1:Play()
+    
+    local boom2 = Instance.new("Sound")
+    boom2.SoundId = SOUND_EXPLODE_2_ID
+    boom2.Volume = 10
+    boom2.Parent = audioAnchor
+    boom2:Play()
+    
+    Lighting.Ambient = origAmbient
+    Lighting.OutdoorAmbient = origOutdoorAmbient
+    Lighting.ClockTime = origClockTime
+    
+    task.delay(7, function()
+        audioAnchor:Destroy()
+    end)
+    
+    local success, objects = pcall(function()
+        return game:GetObjects(MODEL_ID)
+    end)
+    
+    if success and objects and objects[1] then
+        local model = objects[1]
+        
+        model:ScaleTo(0.01)
+        model.Parent = workspace
+        model:PivotTo(CFrame.new(position))
+        
+        activeModel = model
+        blackHoleCenter = position
+        
+        task.spawn(function()
+            local startTime = os.clock()
+            local duration = 0.15
+            while os.clock() - startTime < duration do
+                local progress = (os.clock() - startTime) / duration
+                local currentScale = math.pow(progress, 2) 
+                model:ScaleTo(math.max(0.01, currentScale))
+                task.wait()
+            end
+            model:ScaleTo(1)
+        end)
+        
+        local targetPart = model:IsA("Model") and (model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart")) or model
+        if targetPart then
+            activeLoopSound = Instance.new("Sound")
+            activeLoopSound.SoundId = SOUND_VORTEX_LOOP
+            activeLoopSound.Volume = 1.5
+            activeLoopSound.Looped = true
+            activeLoopSound.Parent = targetPart
+            activeLoopSound:Play()
+
+            activeLoopSound2 = Instance.new("Sound")
+            activeLoopSound2.SoundId = SOUND_VORTEX_LOOP_2
+            activeLoopSound2.Volume = 1.5
+            activeLoopSound2.Looped = true
+            activeLoopSound2.Parent = targetPart
+            activeLoopSound2:Play()
+        end
+    else
+        warn("Failed to dynamically insert your asset ID.")
+    end
+    
+    isCastingEvent = false
+end
+
+-- --- EXTRA RAPID IMPLOSION DEACTIVATION ---
+local function cleanUpBlackHole()
+    if isCastingEvent then return end
+    isCastingEvent = true
+    
+    if activeLoopSound then activeLoopSound:Stop() end
+    if activeLoopSound2 then activeLoopSound2:Stop() end
+    
+    if activeModel then
+        local modelRef = activeModel
+        local savedCenter = blackHoleCenter
+        
+        activeModel = nil
+        blackHoleCenter = nil
+        
+        task.spawn(triggerCollapseCinematicSequence, savedCenter) 
+        
+        local startTime = os.clock()
+        local duration = 0.15 
+        while os.clock() - startTime < duration do
+            local progress = 1 - ((os.clock() - startTime) / duration)
+            modelRef:ScaleTo(math.max(0.01, progress))
+            task.wait()
+        end
+        
+        modelRef:Destroy()
+    end
+    
+    isCastingEvent = false
+end
+
+-- --- BUTTON B TRIPLE PRESS INPUT OVERRIDE WITH SAFETY LOCK ---
+local function handleBlackHoleToggle(actionName, inputState, inputObject)
+    if inputState == Enum.UserInputState.Begin and not isCastingEvent then
+        
+        if isButtonBLocked then 
+            return Enum.ContextActionResult.Pass 
+        end
+        
+        local currentTime = os.clock()
+        
+        if currentTime - lastPressTime > MULTI_PRESS_WINDOW then
+            pressCount = 0
+        end
+        
+        pressCount = pressCount + 1
+        lastPressTime = currentTime
+        
+        if pressCount == requiredPresses then
+            pressCount = 0 
+            
+            if not activeModel then
+                local targetPos = scanForTargetPosition()
+                task.spawn(startCinematicEvent, targetPos) 
+            else
+                cleanUpBlackHole()
+            end
+        end
+        
+        return Enum.ContextActionResult.Sink 
+    end
+    return Enum.ContextActionResult.Pass
+end
+
+ContextActionService:BindAction("VRBlackHoleToggle", handleBlackHoleToggle, false, Enum.KeyCode.ButtonY)
+
+
+-- --- OPTIMIZED CACHE POPULATION ENGINE ---
+local function updateVacuumTargetsCache()
+    local targets = {}
+    
+    local function pullFromPath(rootInstance)
+        if not rootInstance then return end
+        local children = rootInstance:GetChildren()
+        for i = 1, #children do
+            local item = children[i]
+            if item:IsA("BasePart") then
+                table.insert(targets, item)
+            elseif item:IsA("Model") then
+                local descendants = item:GetDescendants()
+                for j = 1, #descendants do
+                    local desc = descendants[j]
+                    if desc:IsA("BasePart") then
+                        table.insert(targets, desc)
+                    end
+                end
+            end
+        end
+    end
+
+    -- Fast static indexing
+    local map = workspace:FindFirstChild("Map")
+    local content = map and map:FindFirstChild("Content")
+    local models = content and content:FindFirstChild("Models")
+    
+    if models then
+        pullFromPath(models:FindFirstChild("Crates"))
+        pullFromPath(models:FindFirstChild("Misc"))
+    end
+
+    pullFromPath(workspace:FindFirstChild("Items"))
+
+    vacuumTargets = targets
+end
+
+-- --- HIGH PERFORMANCE PHYSICS VACUUM LOOP ---
+RunService.RenderStepped:Connect(function(deltaTime)
+    if activeModel and blackHoleCenter then
+        
+        -- Throttled Cache System: Rebuilding targets list 2 times per second instead of 60+ times
+        local currentTime = os.clock()
+        if currentTime - lastCacheUpdate > CACHE_INTERVAL then
+            lastCacheUpdate = currentTime
+            updateVacuumTargetsCache()
+        end
+        
+        -- Local optimizations for loop speeds
+        local center = blackHoleCenter
+        local radius = BLACK_HOLE_RADIUS
+        local forceConstant = PULL_FORCE * deltaTime * 10
+        local targets = vacuumTargets
+        local random = math.random
+        
+        for i = 1, #targets do
+            local object = targets[i]
+            if object and not object.Anchored then
+                
+                local distanceVector = center - object.Position
+                local distance = distanceVector.Magnitude
+                
+                if distance <= radius then
+                    local direction = distanceVector.Unit
+                    local proximityScale = 1 - (distance / radius)
+                    local dynamicForce = direction * (forceConstant * proximityScale)
+                    
+                    object.AssemblyLinearVelocity = object.AssemblyLinearVelocity + dynamicForce
+                    
+                    if distance < 25 then
+                        object.AssemblyAngularVelocity = Vector3.new(random(-6,6), random(-6,6), random(-6,6))
+                    end
+                end
+            end
+        end
+    end
+end)
